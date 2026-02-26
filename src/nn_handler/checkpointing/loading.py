@@ -140,7 +140,7 @@ def load(NNHandler,
     load_state_dict = model_state_dict  # Start with original
 
     # Load into module directly so this is not needed.
-    if saved_parallel: # and not current_parallel:
+    if saved_parallel:  # and not current_parallel:
         # Saved with wrapper, loading into raw model -> strip 'module.'
         # This case is less common if loading into a DDP setup correctly.
         load_state_dict = OrderedDict((k[len("module."):], v) for k, v in model_state_dict.items())
@@ -364,7 +364,7 @@ def initialize(cls, **kwargs):
 
     # Instantiate handler (will auto-detect DDP if env vars set)
     h = cls(mc, device=dev, logger_mode=logm, logger_filename=logf, logger_level=logl,
-                  save_model_code=smc, model_type=mt, **mkw)
+            save_model_code=smc, model_type=mt, **mkw)
 
     h.set_optimizer(kwargs.pop('optimizer_class'), **kwargs.pop('optimizer_kwargs', {}))
     h.set_scheduler(kwargs.pop('scheduler_class', None), **kwargs.pop('scheduler_kwargs', {}))
@@ -478,26 +478,40 @@ def initialize_from_checkpoint(NNHandler,
 
     # --- Load Weights into Model ---
     # Adjust keys for DDP/DP mismatch
-    saved_parallel = any(k.startswith('module.') for k in state_dict.keys())
-    current_parallel = isinstance(handler._model, (DDP, nn.DataParallel))
+    target_model = handler.module  # unwrapped module
     load_state_dict = state_dict
-    if saved_parallel and not current_parallel:
-        load_state_dict = OrderedDict((k[len("module."):], v) for k, v in state_dict.items())
-    elif not saved_parallel and current_parallel:
-        load_state_dict = OrderedDict(('module.' + k, v) for k, v in state_dict.items())
 
-    # Load into the underlying module
+    def strip_all_module_prefixes(sd: dict) -> OrderedDict:
+        out = OrderedDict()
+        for k, v in sd.items():
+            while k.startswith("module."):
+                k = k[len("module."):]
+            out[k] = v
+        return out
+
+    def add_module_prefix(sd: dict) -> OrderedDict:
+        return OrderedDict((k if k.startswith("module.") else f"module.{k}", v) for k, v in sd.items())
+
+    saved_parallel = any(k.startswith("module.") for k in load_state_dict.keys())
+    target_parallel = isinstance(target_model, (DDP, nn.DataParallel))
+
+    if saved_parallel and not target_parallel:
+        load_state_dict = strip_all_module_prefixes(load_state_dict)
+    elif not saved_parallel and target_parallel:
+        load_state_dict = add_module_prefix(load_state_dict)
+
     try:
-        missing_keys, unexpected_keys = handler.module.load_state_dict(load_state_dict, strict=strict_load)
-        if missing_keys: handler.warn(f" Missing keys when loading weights: {missing_keys}")
-        if unexpected_keys: handler.warn(
-            f" Unexpected keys when loading weights: {unexpected_keys}")
+        incompatible = target_model.load_state_dict(load_state_dict, strict=strict_load)
+        if incompatible.missing_keys:
+            handler.warn(f" Missing keys when loading weights: {incompatible.missing_keys}")
+        if incompatible.unexpected_keys:
+            handler.warn(f" Unexpected keys when loading weights: {incompatible.unexpected_keys}")
         handler.log(f"Model weights loaded successfully from {os.path.basename(checkpoint_path)}.")
-        handler.warn(
-            "Initialized from weights checkpoint: Optimizer, scheduler, history, etc., are NOT loaded.")
+        handler.warn("Initialized from weights checkpoint: Optimizer, scheduler, history, etc., are NOT loaded.")
     except Exception as e:
         raise RuntimeError(
-            f"Rank {current_rank}: Failed to load model weights from checkpoint state_dict: {e}") from e
+            f"Rank {current_rank}: Failed to load model weights from checkpoint state_dict: {e}"
+        ) from e
 
     # Barrier to ensure all ranks finish loading weights
     if is_distributed_load:
