@@ -1,4 +1,5 @@
 import copy
+import math
 import warnings
 from typing import Any, Dict, Optional
 
@@ -136,3 +137,208 @@ class ParamScheduler(Callback):
                 print(msg)
             if self.handler.logger:
                 self.handler.logger.info(msg)
+
+
+class TerminateOnInvalidMetric(Callback):
+    """Stops training when a monitored metric becomes NaN or +/-Inf.
+
+    This callback is useful to fail fast when a run diverges and avoid wasting
+    compute time.
+
+    Args:
+        monitor (str): Metric name to monitor.
+        check_batch_level (bool): Check metric on train/val batch end hooks.
+        check_epoch_level (bool): Check metric on epoch end hook.
+        verbose (int): Verbosity mode. >0 prints a warning message.
+    """
+
+    def __init__(self,
+                 monitor: str = 'loss',
+                 check_batch_level: bool = True,
+                 check_epoch_level: bool = True,
+                 verbose: int = 1):
+        super().__init__()
+        self.monitor = monitor
+        self.check_batch_level = check_batch_level
+        self.check_epoch_level = check_epoch_level
+        self.verbose = verbose
+        self.triggered = False
+        self.triggered_on = None
+
+    @staticmethod
+    def _is_invalid(value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, torch.Tensor):
+            if value.numel() == 0:
+                return False
+            return not torch.isfinite(value).all().item()
+        if isinstance(value, (int, float)):
+            return not math.isfinite(float(value))
+        return False
+
+    def _check_and_stop(self, logs: Optional[Dict[str, Any]], where: str):
+        logs = logs or {}
+        current = logs.get(self.monitor)
+        if self._is_invalid(current):
+            self.triggered = True
+            self.triggered_on = where
+            if self.handler:
+                self.handler._stop_training = True
+            msg = (
+                f"TerminateOnInvalidMetric: invalid value detected for '{self.monitor}' "
+                f"at {where} (value={current}). Stopping training."
+            )
+            if self.verbose > 0:
+                warnings.warn(msg, RuntimeWarning)
+
+    def on_train_begin(self, logs: Optional[Dict[str, Any]] = None):
+        self.triggered = False
+        self.triggered_on = None
+
+    def on_train_batch_end(self, batch: int, logs: Optional[Dict[str, Any]] = None):
+        if self.check_batch_level:
+            self._check_and_stop(logs, where=f"train_batch_end[{batch}]")
+
+    def on_val_batch_end(self, batch: int, logs: Optional[Dict[str, Any]] = None):
+        if self.check_batch_level:
+            self._check_and_stop(logs, where=f"val_batch_end[{batch}]")
+
+    def on_epoch_end(self, epoch: int, logs: Optional[Dict[str, Any]] = None):
+        if self.check_epoch_level:
+            self._check_and_stop(logs, where=f"epoch_end[{epoch + 1}]")
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            'triggered': self.triggered,
+            'triggered_on': self.triggered_on,
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]):
+        self.triggered = state_dict.get('triggered', False)
+        self.triggered_on = state_dict.get('triggered_on')
+
+
+class BestMetricTracker(Callback):
+    """Tracks and logs the best value seen for a metric across epochs.
+
+    Args:
+        monitor (str): Metric key in epoch logs.
+        mode (str): One of {'min', 'max'}.
+        min_delta (float): Minimum improvement to qualify as a new best.
+    """
+
+    def __init__(self, monitor: str = 'val_loss', mode: str = 'min', min_delta: float = 0.0):
+        super().__init__()
+        if mode not in {'min', 'max'}:
+            raise ValueError("mode must be either 'min' or 'max'")
+
+        self.monitor = monitor
+        self.mode = mode
+        self.min_delta = float(min_delta)
+        self.best_value: Optional[float] = None
+        self.best_epoch: Optional[int] = None
+
+    def on_train_begin(self, logs: Optional[Dict[str, Any]] = None):
+        self.best_value = None
+        self.best_epoch = None
+
+    def _is_improvement(self, current: float) -> bool:
+        if self.best_value is None:
+            return True
+        if self.mode == 'min':
+            return current < (self.best_value - self.min_delta)
+        return current > (self.best_value + self.min_delta)
+
+    def on_epoch_end(self, epoch: int, logs: Optional[Dict[str, Any]] = None):
+        logs = logs or {}
+        current = logs.get(self.monitor)
+        if current is None:
+            return
+        if isinstance(current, torch.Tensor):
+            if current.numel() == 0:
+                return
+            current = current.detach().float().mean().item()
+        else:
+            current = float(current)
+
+        if not math.isfinite(current):
+            return
+
+        if self._is_improvement(current):
+            self.best_value = current
+            self.best_epoch = epoch + 1
+
+        if self.best_value is not None and self.best_epoch is not None:
+            logs[f'best_{self.monitor}'] = self.best_value
+            logs[f'best_{self.monitor}_epoch'] = self.best_epoch
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            'best_value': self.best_value,
+            'best_epoch': self.best_epoch,
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]):
+        self.best_value = state_dict.get('best_value')
+        self.best_epoch = state_dict.get('best_epoch')
+
+
+class MetricThresholdStopping(Callback):
+    """Stops training once a monitored metric crosses a target threshold.
+
+    Useful for evaluation-driven stopping criteria, e.g. stopping when
+    ``val_accuracy >= 0.99`` or ``val_loss <= 1e-3``.
+    """
+
+    def __init__(self, monitor: str, threshold: float, mode: str = 'max', verbose: int = 1):
+        super().__init__()
+        if mode not in {'min', 'max'}:
+            raise ValueError("mode must be either 'min' or 'max'")
+        self.monitor = monitor
+        self.threshold = float(threshold)
+        self.mode = mode
+        self.verbose = verbose
+        self.reached = False
+        self.reached_epoch: Optional[int] = None
+
+    def on_train_begin(self, logs: Optional[Dict[str, Any]] = None):
+        self.reached = False
+        self.reached_epoch = None
+
+    def on_epoch_end(self, epoch: int, logs: Optional[Dict[str, Any]] = None):
+        logs = logs or {}
+        current = logs.get(self.monitor)
+        if current is None:
+            return
+        if isinstance(current, torch.Tensor):
+            if current.numel() == 0:
+                return
+            current = current.detach().float().mean().item()
+        else:
+            current = float(current)
+
+        if not math.isfinite(current):
+            return
+
+        condition = current <= self.threshold if self.mode == 'min' else current >= self.threshold
+        if condition:
+            self.reached = True
+            self.reached_epoch = epoch + 1
+            if self.handler:
+                self.handler._stop_training = True
+            if self.verbose > 0:
+                print(
+                    f"MetricThresholdStopping: '{self.monitor}' reached {current:.6g} "
+                    f"(threshold={self.threshold:.6g}, mode={self.mode}) at epoch {self.reached_epoch}."
+                )
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            'reached': self.reached,
+            'reached_epoch': self.reached_epoch,
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]):
+        self.reached = state_dict.get('reached', False)
+        self.reached_epoch = state_dict.get('reached_epoch')
